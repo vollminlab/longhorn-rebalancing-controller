@@ -3,6 +3,7 @@ package controller
 import (
 	"context"
 	"fmt"
+	"sort"
 	"strconv"
 	"sync"
 	"time"
@@ -440,18 +441,32 @@ func (r *RebalancingReconciler) evictRebalance(
 		}
 	}
 
-	targetNode, maxPct := mostLoadedNode(stats)
-	if targetNode == "" || maxPct < cfg.Rebalance.NodeUsageThreshold {
+	// Walk every overloaded node, hottest first, and take the first one with a
+	// movable replica. Stopping at the hottest node alone stalled the controller
+	// for weeks: on 2026-12-09 that was a DMZ worker whose replicas could not
+	// leave the DMZ pair, so w01 and w04, both over threshold, were never tried.
+	var targetNode string
+	var maxPct float64
+	var victim *lhv1b2.LonghornReplica
+	var stuck []string
+	for _, node := range overloadedNodes(stats, cfg.Rebalance.NodeUsageThreshold) {
+		viable := filterViableReplicas(stats[node].replicas, node, volumeToSC, scEligibility, stats, volumeNodes, cfg.MinDestinationFreePct)
+		viable = filterAttachedReplicas(viable, vols)
+		viable = r.filterVolumeBackoff(viable, cfg, now)
+		if victim = findVictim(viable, cfg.Rebalance.SmallestFirst); victim != nil {
+			targetNode, maxPct = node, stats[node].usagePct
+			break
+		}
+		stuck = append(stuck, node)
+	}
+	if victim == nil {
+		if len(stuck) > 0 {
+			log.Info("no movable replica on any overloaded node", "nodes", stuck)
+		}
 		return false, nil
 	}
-
-	viable := filterViableReplicas(stats[targetNode].replicas, targetNode, volumeToSC, scEligibility, stats, volumeNodes, cfg.MinDestinationFreePct)
-	viable = filterAttachedReplicas(viable, vols)
-	viable = r.filterVolumeBackoff(viable, cfg, now)
-	victim := findVictim(viable, cfg.Rebalance.SmallestFirst)
-	if victim == nil {
-		log.Info("no movable replica on overloaded node", "node", targetNode)
-		return false, nil
+	if len(stuck) > 0 {
+		log.Info("skipped overloaded nodes with no movable replica", "nodes", stuck)
 	}
 
 	size, _ := strconv.ParseInt(victim.Spec.VolumeSize, 10, 64)
@@ -700,6 +715,25 @@ func mostLoadedNode(stats map[string]*nodeStats) (string, float64) {
 		}
 	}
 	return name, maxPct
+}
+
+// overloadedNodes returns the nodes at or above threshold percent usage, hottest
+// first. Ties break on name so the order is stable across reconciles.
+func overloadedNodes(stats map[string]*nodeStats, threshold float64) []string {
+	var nodes []string
+	for n, s := range stats {
+		if s.usagePct >= threshold {
+			nodes = append(nodes, n)
+		}
+	}
+	sort.Slice(nodes, func(i, j int) bool {
+		a, b := stats[nodes[i]].usagePct, stats[nodes[j]].usagePct
+		if a != b {
+			return a > b
+		}
+		return nodes[i] < nodes[j]
+	})
+	return nodes
 }
 
 func byteExtremes(stats map[string]*nodeStats) (maxBytes, minBytes int64, maxNode, minNode string) {

@@ -476,3 +476,93 @@ func TestEvictSteadyState_HonoursMaintenanceWindow(t *testing.T) {
 		})
 	}
 }
+
+// TestEvictRebalance_SkipsStuckHottestNode models 2026-12-09. The fullest node by
+// percent was a DMZ worker (95%) whose replicas had nowhere to go: their storage
+// class pins them to the two DMZ nodes and the other one already held the peer.
+// evictRebalance only ever looked at that node, logged "no movable replica" 720
+// times in one window, and never reached w04 (78%) or w01 (77%), which were over
+// threshold and had replicas that could move. It must fall through to the next
+// overloaded node.
+func TestEvictRebalance_SkipsStuckHottestNode(t *testing.T) {
+	dmzVol := mkVolume("pvc-dmz", 2)
+	dmzRep := mkNSReplica("pvc-dmz-r-1", "w06", "pvc-dmz", 20*gib)
+	vol := mkVolume("pvc-a", 3)
+	r1 := mkNSReplica("pvc-a-r-1", "w04", "pvc-a", 20*gib)
+	c := moveClient(t, dmzVol, dmzRep, vol, r1)
+	rec := &RebalancingReconciler{Client: c}
+
+	cfg := config.Default()
+	cfg.DryRun = false
+	cfg.Rebalance.MaintenanceWindow = "00:00-23:59"
+	cfg.Rebalance.NodeUsageThreshold = 75
+
+	stats := map[string]*nodeStats{
+		"w02": mkStats(100*gib, 248*gib),
+		"w04": mkStats(194*gib, 248*gib), // 78%: over threshold, movable
+		"w05": mkStats(126*gib, 193*gib), // holds the DMZ peer
+		"w06": mkStats(185*gib, 193*gib), // 95.9%: hottest, nothing movable
+	}
+	stats["w06"].replicas = []*lhv1b2.LonghornReplica{dmzRep}
+	stats["w04"].replicas = []*lhv1b2.LonghornReplica{r1}
+
+	scEligibility := allNodesEligible(stats)
+	scEligibility["longhorn-dmz"] = map[string]struct{}{"w05": {}, "w06": {}}
+	volumeToSC := map[string]string{"pvc-dmz": "longhorn-dmz", "pvc-a": "longhorn"}
+	volumeNodes := map[string]map[string]struct{}{
+		"pvc-dmz": {"w05": {}, "w06": {}},
+		"pvc-a":   {"w04": {}},
+	}
+	vols := &lhv1b2.LonghornVolumeList{Items: []lhv1b2.LonghornVolume{*dmzVol, *vol}}
+	reps := &lhv1b2.LonghornReplicaList{Items: []lhv1b2.LonghornReplica{*dmzRep, *r1}}
+
+	moved, err := rec.evictRebalance(context.Background(), cfg, stats, volumeToSC,
+		scEligibility, volumeNodes, vols, reps, time.Now())
+	if err != nil {
+		t.Fatalf("evictRebalance: %v", err)
+	}
+	if !moved {
+		t.Fatal("evictRebalance gave up on the stuck hottest node instead of trying w04")
+	}
+	if got := getVolume(t, c, "pvc-a").Spec.NumberOfReplicas; got != 4 {
+		t.Fatalf("pvc-a replicas = %d, want 4 (surged off w04)", got)
+	}
+	if got := getVolume(t, c, "pvc-dmz").Spec.NumberOfReplicas; got != 2 {
+		t.Fatalf("pvc-dmz replicas = %d, want 2 (untouched)", got)
+	}
+}
+
+// TestEvictRebalance_NothingMovableAnywhere: when every overloaded node is stuck,
+// no move starts.
+func TestEvictRebalance_NothingMovableAnywhere(t *testing.T) {
+	dmzVol := mkVolume("pvc-dmz", 2)
+	dmzRep := mkNSReplica("pvc-dmz-r-1", "w06", "pvc-dmz", 20*gib)
+	c := moveClient(t, dmzVol, dmzRep)
+	rec := &RebalancingReconciler{Client: c}
+
+	cfg := config.Default()
+	cfg.DryRun = false
+	cfg.Rebalance.MaintenanceWindow = "00:00-23:59"
+	cfg.Rebalance.NodeUsageThreshold = 75
+
+	stats := map[string]*nodeStats{
+		"w02": mkStats(100*gib, 248*gib),
+		"w05": mkStats(126*gib, 193*gib),
+		"w06": mkStats(185*gib, 193*gib),
+	}
+	stats["w06"].replicas = []*lhv1b2.LonghornReplica{dmzRep}
+	scEligibility := allNodesEligible(stats)
+	scEligibility["longhorn-dmz"] = map[string]struct{}{"w05": {}, "w06": {}}
+
+	moved, err := rec.evictRebalance(context.Background(), cfg, stats,
+		map[string]string{"pvc-dmz": "longhorn-dmz"}, scEligibility,
+		map[string]map[string]struct{}{"pvc-dmz": {"w05": {}, "w06": {}}},
+		&lhv1b2.LonghornVolumeList{Items: []lhv1b2.LonghornVolume{*dmzVol}},
+		&lhv1b2.LonghornReplicaList{Items: []lhv1b2.LonghornReplica{*dmzRep}}, time.Now())
+	if err != nil {
+		t.Fatalf("evictRebalance: %v", err)
+	}
+	if moved {
+		t.Fatal("evictRebalance started a move with nothing movable")
+	}
+}
