@@ -604,6 +604,10 @@ func (r *RebalancingReconciler) evictSteadyState(
 //     least minFreePct of its Longhorn disk capacity actually free, so a rebuild
 //     cannot push a node toward disk-space alerts.
 //
+// Replicas pinned with hardNodeAffinity (the local replica of a dataLocality
+// best-effort volume) are never viable: Longhorn rebuilds them on the node they
+// are pinned to, so the move would only cost a full rebuild.
+//
 // Longhorn, not this controller, picks the actual rebuild destination — but
 // postMoveMaxLoad is monotone in destination load, so if any destination lowers
 // the peak, the least-loaded one (Longhorn's preference) does too.
@@ -619,6 +623,11 @@ func filterViableReplicas(
 	globalMax := maxScheduled(stats)
 	var viable []*lhv1b2.LonghornReplica
 	for _, rep := range replicas {
+		if rep.Spec.HardNodeAffinity != "" {
+			// Pinned by data locality: Longhorn rebuilds it on the same node,
+			// so moving it is pure rebuild churn (2026-12-11/12, 60 GiB twice).
+			continue
+		}
 		size, err := strconv.ParseInt(rep.Spec.VolumeSize, 10, 64)
 		if err != nil {
 			continue // can't model the move without a size
