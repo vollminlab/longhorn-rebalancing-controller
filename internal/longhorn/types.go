@@ -129,6 +129,10 @@ type LonghornReplicaSpec struct {
 	VolumeSize        string `json:"volumeSize,omitempty"`
 	Active            bool   `json:"active,omitempty"`
 	EvictionRequested bool   `json:"evictionRequested,omitempty"`
+	// HardNodeAffinity pins the replica to one node. Longhorn sets it on the
+	// local replica of a dataLocality best-effort volume, and rebuilds a
+	// removed pinned replica on that same node.
+	HardNodeAffinity string `json:"hardNodeAffinity,omitempty"`
 	// HealthyAt is set by Longhorn once the replica holds a full copy of the
 	// data; FailedAt is set when the replica fails. Both live in spec, not
 	// status, in Longhorn's data model.

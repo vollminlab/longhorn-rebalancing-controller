@@ -306,3 +306,32 @@ func TestFindVictim_BiggestFirst(t *testing.T) {
 		t.Fatalf("smallest-first picked %s", v.Name)
 	}
 }
+
+// TestFilterViable_SkipsLocalityPinnedReplica models 2026-12-11/12. A volume
+// with dataLocality best-effort keeps one replica pinned (hardNodeAffinity) to
+// the node it is attached to. The controller moved that 60 GiB replica off w01
+// in both windows, and Longhorn rebuilt it on w01 within minutes each time:
+// 120 GiB of rebuild I/O a day that changed nothing. A pinned replica must
+// never be a victim.
+func TestFilterViable_SkipsLocalityPinnedReplica(t *testing.T) {
+	stats := map[string]*nodeStats{
+		"w01": mkStats(220*gib, 250*gib),
+		"w02": mkStats(100*gib, 250*gib),
+	}
+	pinned := mkReplica("vm-r1", "w01", "vm-vol", 60*gib)
+	pinned.Spec.HardNodeAffinity = "w01"
+	free := mkReplica("other-r1", "w01", "other-vol", 20*gib)
+
+	viable := filterViableReplicas(
+		[]*lhv1b2.LonghornReplica{pinned, free}, "w01",
+		map[string]string{"vm-vol": "longhorn", "other-vol": "longhorn"}, allNodesEligible(stats),
+		stats, map[string]map[string]struct{}{"vm-vol": {"w01": {}}, "other-vol": {"w01": {}}}, 25.0,
+	)
+	if len(viable) != 1 || viable[0].Name != "other-r1" {
+		names := []string{}
+		for _, r := range viable {
+			names = append(names, r.Name)
+		}
+		t.Fatalf("viable = %v, want only other-r1 (vm-r1 is pinned to w01)", names)
+	}
+}
